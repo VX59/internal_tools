@@ -88,7 +88,7 @@ def open_browser():
     webbrowser.open(auth_url)
 
 
-# threading.Thread(target=open_browser, daemon=True).start()
+threading.Thread(target=open_browser, daemon=True).start()
 
 server = HTTPServer(("127.0.0.1", 8888), make_handler())
 print("Waiting for Spotify callback...")
