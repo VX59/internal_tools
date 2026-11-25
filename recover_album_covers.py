@@ -1,13 +1,15 @@
-from sqlalchemy.orm import sessionmaker
+import asyncio
+import json
+
+import requests
 from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
+
+from database.db import get_session
 from database.models import Albums
-from settings import get_settings, Settings
 from musiql_api.add_music_request_api import refresh_access_token
 from musiql_api.data_models import spotify_album
-from database.db import get_session
-import json
-import asyncio
-import requests
+from settings import Settings, get_settings
 
 MAX_RETRIES = 3
 

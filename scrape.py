@@ -1,38 +1,34 @@
-import random
-import requests
-from datetime import datetime
+import asyncio
 import os
+import pickle
+import random
 import shutil
-from musiql_api.data_models import spotify_item
-from settings import Settings, get_settings
-
-import subprocess
 import signal
-
+import subprocess
 import time
+from datetime import datetime
 
-from utility import logger, JobStatus, JobTypes, make_uri, retry, load_codes
+import requests
+from sqlalchemy import func, update
+from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
+from tqdm import tqdm
+
+from boto3_tools import S3, get_S3
 from database.db import get_session
 from database.models import (
-    MusiqlRepository,
-    Artists,
-    Albums,
     AlbumArtistAssociation,
+    Albums,
+    Artists,
+    MusiqlRepository,
     RecordArtistAssociation,
-    Users,
-    UserLirbary,
     UploadJobs,
+    UserLirbary,
+    Users,
 )
-from boto3_tools import S3, get_S3
-from tqdm import tqdm
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy import update
-from sqlalchemy.future import select
-from sqlalchemy import func
-import asyncio
-import pickle
-from typing import List, Optional
-
+from musiql_api.data_models import spotify_item
+from settings import Settings, get_settings
+from utility import JobStatus, JobTypes, load_codes, logger, make_uri, retry
 
 settings: Settings = get_settings()
 s3_api: S3 = get_S3()
@@ -53,9 +49,9 @@ def get_devices(code_holder):
     return response
 
 
-import os, time
 
 DEVICE_NAME = os.environ.get("SPOTIFY_DEVICE_NAME", "musiql-listener")
+
 
 def get_computer_device_id(code_holder, name=None, timeout=30) -> str:
     name = name or DEVICE_NAME
@@ -66,8 +62,11 @@ def get_computer_device_id(code_holder, name=None, timeout=30) -> str:
             if d.get("name") == name:
                 return d["id"]
         if time.time() > deadline:
-            raise RuntimeError(f"{name!r} not found among: {[d['name'] for d in devices]}")
+            raise RuntimeError(
+                f"{name!r} not found among: {[d['name'] for d in devices]}"
+            )
         time.sleep(2)
+
 
 device_id = None
 
@@ -97,9 +96,9 @@ def set_volume(code_holder, device_id, percent: int = 100):
             "https://api.spotify.com/v1/me/player/volume",
             params={"volume_percent": percent, "device_id": device_id},
             headers={"Authorization": f"Bearer {code_holder['access_token']}"},
-            timeout=10
-
+            timeout=10,
         )
+
     r = request_set_volume()
     r.raise_for_status()
 
@@ -194,7 +193,7 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
                     result = await session.execute(check_record)
                     if result.first() is not None:
                         print(
-                            f"record {record.name} by {str([a.name for a in record.artists])} exists -> skip recording"
+                            f"record {record.name} by {[a.name for a in record.artists]!s} exists -> skip recording"
                         )
 
                         if job.progress < job.subtasks:
@@ -390,9 +389,9 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
                         )
                         session.add(record_db_obj)
                     else:
-                        logger.debug(f"record already recorded")
+                        logger.debug("record already recorded")
                         continue
-                    
+
                     await session.commit()
 
                     for artist in artist_db_objs:
@@ -486,7 +485,7 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
                 job.status = JobStatus.failed
                 job.err_msg = str(e)
                 if e is not ValueError:
-                    logger.exception(f"Job failed with a fatal error: {str(e)}")
+                    logger.exception(f"Job failed with a fatal error: {e!s}")
                     job.retry = True
 
                 session.add(job)
@@ -495,16 +494,17 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
             logger.exception(e)
 
 
-async def collect_jobs() -> Optional[List[UploadJobs]]:
+async def collect_jobs() -> list[UploadJobs] | None:
     async with session_maker() as session:
+        remaining = UploadJobs.subtasks - UploadJobs.progress
         stmt = (
             select(UploadJobs)
             .where(UploadJobs.status != JobStatus.finished)
-            .order_by(UploadJobs.subtasks.asc())
+            .order_by(remaining.asc())
         )
         result = await session.execute(stmt)
 
-        jobs: List[UploadJobs] = result.scalars().all()
+        jobs: list[UploadJobs] = list(result.scalars().all())
 
         if not jobs:
             logger.info("no unfinished jobs found")
@@ -601,6 +601,7 @@ async def _main():
 
 def main():
     asyncio.run(_main())
+
 
 if __name__ == "__main__":
     main()

@@ -1,13 +1,15 @@
-import threading
-import urllib.parse
-import webbrowser
-import secrets
 import base64
 import json
-import requests
+import secrets
+import threading
 import time
+import urllib.parse
+import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from settings import get_settings, Settings
+
+import requests
+
+from settings import Settings, get_settings
 
 settings: Settings = get_settings()
 
