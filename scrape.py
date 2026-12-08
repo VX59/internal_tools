@@ -49,7 +49,6 @@ def get_devices(code_holder):
     return response
 
 
-
 DEVICE_NAME = os.environ.get("SPOTIFY_DEVICE_NAME", "musiql-listener")
 
 
