@@ -1,38 +1,34 @@
-import random
-import requests
-from datetime import datetime
+import asyncio
 import os
+import pickle
+import random
 import shutil
-from musiql_api.data_models import spotify_item
-from settings import Settings, get_settings
-
-import subprocess
 import signal
-
+import subprocess
 import time
+from datetime import datetime
 
-from utility import logger, JobStatus, JobTypes, make_uri, retry, load_codes
+import requests
+from sqlalchemy import func, update
+from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
+from tqdm import tqdm
+
+from boto3_tools import S3, get_S3
 from database.db import get_session
 from database.models import (
-    MusiqlRepository,
-    Artists,
-    Albums,
     AlbumArtistAssociation,
+    Albums,
+    Artists,
+    MusiqlRepository,
     RecordArtistAssociation,
-    Users,
-    UserLirbary,
     UploadJobs,
+    UserLirbary,
+    Users,
 )
-from boto3_tools import S3, get_S3
-from tqdm import tqdm
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy import update
-from sqlalchemy.future import select
-from sqlalchemy import func
-import asyncio
-import pickle
-from typing import List, Optional
-
+from musiql_api.data_models import spotify_item
+from settings import Settings, get_settings
+from utility import JobStatus, JobTypes, load_codes, logger, make_uri, retry
 
 settings: Settings = get_settings()
 s3_api: S3 = get_S3()
@@ -45,22 +41,30 @@ def get_devices(code_holder):
         return requests.get(
             url="https://api.spotify.com/v1/me/player/devices",
             headers={"Authorization": f"Bearer {code_holder['access_token']}"},
+            timeout=10,
         )
 
     response = request_get_devices()
-    print(response.json())
-
+    logger.debug(f"devices: {response.json()}")
     return response
 
 
-def get_computer_device_id(code_holder, name="jacob-server") -> str:
-    response = get_devices(code_holder)
-    devices = response.json().get("devices", [])
-    for d in devices:
-        if d.get("name") == name:
-            return d["id"]
+DEVICE_NAME = os.environ.get("SPOTIFY_DEVICE_NAME", "musiql-listener")
 
-    raise RuntimeError(f"{name} found among: {[d['name'] for d in devices]}")
+
+def get_computer_device_id(code_holder, name=None, timeout=30) -> str:
+    name = name or DEVICE_NAME
+    deadline = time.time() + timeout
+    while True:
+        devices = get_devices(code_holder).json().get("devices", [])
+        for d in devices:
+            if d.get("name") == name:
+                return d["id"]
+        if time.time() > deadline:
+            raise RuntimeError(
+                f"{name!r} not found among: {[d['name'] for d in devices]}"
+            )
+        time.sleep(2)
 
 
 device_id = None
@@ -76,9 +80,36 @@ def activate_device(code_holder, device_id):
                 "Content-Type": "application/json",
             },
             json={"device_ids": [device_id], "play": False},
+            timeout=10,
         )
 
-    request_activate_device()
+    r = request_activate_device()
+    logger.info(f"activate status={r.status_code} body={r.text}")
+    return r
+
+
+def set_volume(code_holder, device_id, percent: int = 100):
+    @retry(code_holder, label=f"set volume on device {device_id} to %{percent}")
+    def request_set_volume():
+        return requests.put(
+            "https://api.spotify.com/v1/me/player/volume",
+            params={"volume_percent": percent, "device_id": device_id},
+            headers={"Authorization": f"Bearer {code_holder['access_token']}"},
+            timeout=10,
+        )
+
+    r = request_set_volume()
+    r.raise_for_status()
+
+
+def wait_until_active(code_holder, device_id, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        devices = get_devices(code_holder).json().get("devices", [])
+        if any(d["id"] == device_id and d.get("is_active") for d in devices):
+            return True
+        time.sleep(1)
+    return False
 
 
 def trigger_playback(code_holder, uri: str):
@@ -161,7 +192,7 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
                     result = await session.execute(check_record)
                     if result.first() is not None:
                         print(
-                            f"record {record.name} by {str([a.name for a in record.artists])} exists -> skip recording"
+                            f"record {record.name} by {[a.name for a in record.artists]!s} exists -> skip recording"
                         )
 
                         if job.progress < job.subtasks:
@@ -356,6 +387,9 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
                             external_uri=external_record_uri,
                         )
                         session.add(record_db_obj)
+                    else:
+                        logger.debug("record already recorded")
+                        continue
 
                     await session.commit()
 
@@ -450,7 +484,7 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
                 job.status = JobStatus.failed
                 job.err_msg = str(e)
                 if e is not ValueError:
-                    logger.exception(f"Job failed with a fatal error: {str(e)}")
+                    logger.exception(f"Job failed with a fatal error: {e!s}")
                     job.retry = True
 
                 session.add(job)
@@ -459,16 +493,17 @@ async def scrape_records(code_holder, items: list[tuple[spotify_item, UploadJobs
             logger.exception(e)
 
 
-async def collect_jobs() -> Optional[List[UploadJobs]]:
+async def collect_jobs() -> list[UploadJobs] | None:
     async with session_maker() as session:
+        remaining = UploadJobs.subtasks - UploadJobs.progress
         stmt = (
             select(UploadJobs)
             .where(UploadJobs.status != JobStatus.finished)
-            .order_by(UploadJobs.subtasks.asc())
+            .order_by(remaining.asc())
         )
         result = await session.execute(stmt)
 
-        jobs: List[UploadJobs] = result.scalars().all()
+        jobs: list[UploadJobs] = list(result.scalars().all())
 
         if not jobs:
             logger.info("no unfinished jobs found")
@@ -477,17 +512,32 @@ async def collect_jobs() -> Optional[List[UploadJobs]]:
         return jobs
 
 
+def clear_dir(path):
+    for entry in os.scandir(path):
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.remove(entry.path)
+
+
 async def _main():
 
     code_holder = load_codes(s3_api)
 
     subprocess.run(["pactl", "set-default-sink", "virtual_sink"], check=True)
-    print("Default sink set to virtual_sink")
+    logger.debug("Default sink set to virtual_sink")
 
     global device_id
     device_id = get_computer_device_id(code_holder)
-    print(f"Using device: {device_id}")
-    activate_device(code_holder, device_id)
+    logger.debug(f"Using device: {device_id}")
+
+    r = activate_device(code_holder, device_id)
+    if r.status_code not in (200, 202, 204):
+        raise RuntimeError(f"transfer failed: {r.status_code} {r.text}")
+    if not wait_until_active(code_holder, device_id):
+        logger.warning("device never became active")
+
+    r = set_volume(code_holder, device_id)
 
     while True:
         jobs = await collect_jobs()
@@ -496,6 +546,9 @@ async def _main():
 
         async def get_records(jobs):
             all_records_list = []
+
+            if jobs is None:
+                return
 
             n = len(jobs)
             for job in jobs:
@@ -521,10 +574,15 @@ async def _main():
                 all_records_list.extend(result)
 
             random.shuffle(all_records_list)
-            all_records_sorted = sorted(all_records_list, key=lambda x: x[2])
-            while all_records_sorted:
-                chunk = all_records_sorted[:10]
-                all_records_sorted = all_records_sorted[10:]
+
+            chunks = []
+            while all_records_list:
+                chunks.append(all_records_list[:10])
+                all_records_list = all_records_list[10:]
+
+            sorted_chunks = sorted(chunks, key=lambda chunk: sum(r[2] for r in chunk))
+
+            for chunk in sorted_chunks:
                 check_jobs = await collect_jobs()
                 if {job.uri for job in check_jobs} != {job.uri for job in jobs}:
                     logger.info(f"remixing jobs with new records + {len(check_jobs)}")
@@ -537,9 +595,12 @@ async def _main():
             items = list(zip(records, jobs))
             await scrape_records(code_holder=code_holder, items=items)
 
-        shutil.rmtree("musiql_dump")
-        os.mkdir("musiql_dump")
+        clear_dir("musiql_dump")
 
 
 def main():
     asyncio.run(_main())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,13 +1,15 @@
-import threading
-import urllib.parse
-import webbrowser
-import secrets
 import base64
 import json
-import requests
+import secrets
+import threading
 import time
+import urllib.parse
+import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from settings import get_settings, Settings
+
+import requests
+
+from settings import Settings, get_settings
 
 settings: Settings = get_settings()
 
@@ -88,7 +90,7 @@ def open_browser():
     webbrowser.open(auth_url)
 
 
-# threading.Thread(target=open_browser, daemon=True).start()
+threading.Thread(target=open_browser, daemon=True).start()
 
 server = HTTPServer(("127.0.0.1", 8888), make_handler())
 print("Waiting for Spotify callback...")
